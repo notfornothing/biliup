@@ -307,7 +307,8 @@ impl MergeScratch {
             return;
         };
         for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str() else {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
                 continue;
             };
             if name.starts_with(&prefix) && name.ends_with(".ts") {
