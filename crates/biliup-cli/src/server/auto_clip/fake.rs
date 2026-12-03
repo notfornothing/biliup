@@ -5,7 +5,6 @@
 //! `FAKE_OPENAI_ADDR=127.0.0.1:18080 cargo test -p biliup-cli serve_fake_openai -- --ignored`
 
 use axum::Router;
-use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -191,7 +190,12 @@ impl Drop for FakeServer {
     }
 }
 
-async fn chat(State(shared): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+async fn chat(State(shared): State<Shared>, request: axum::extract::Request) -> Response {
+    let headers = request.headers().clone();
+    // 不用 `Bytes` 提取器：它默认只收 2MB，切片测试的音频和长对话会直接 413。
+    let Ok(body) = axum::body::to_bytes(request.into_body(), usize::MAX).await else {
+        return error(StatusCode::BAD_REQUEST, "读请求体失败");
+    };
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let model = body["model"].as_str().unwrap_or_default().to_string();
     let has_image = body["messages"]
@@ -282,7 +286,14 @@ async fn chat(State(shared): State<Shared>, headers: HeaderMap, body: Bytes) -> 
     .into_response()
 }
 
-async fn transcriptions(State(shared): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+async fn transcriptions(
+    State(shared): State<Shared>,
+    request: axum::extract::Request,
+) -> Response {
+    let headers = request.headers().clone();
+    let Ok(body) = axum::body::to_bytes(request.into_body(), usize::MAX).await else {
+        return error(StatusCode::BAD_REQUEST, "读请求体失败");
+    };
     let form = parse_multipart(&headers, &body);
     let model = form.get("model").cloned().unwrap_or_default();
     let verbose = form.get("response_format").map(String::as_str) == Some("verbose_json");

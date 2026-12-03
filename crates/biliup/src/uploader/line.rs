@@ -72,12 +72,7 @@ impl Parcel {
         if video.title.is_none()
             && let Some(filename) = self.video_file.filepath.file_stem().and_then(OsStr::to_str)
         {
-            // B站限制分P视频标题不能超过80字符，需要截断
-            video.title = Some(if filename.chars().count() >= 80 {
-                Video::truncate_title(filename, 80)
-            } else {
-                filename.to_string()
-            });
+            video.title = Some(part_title_from_stem(filename));
         };
         Ok(video)
     }
@@ -315,13 +310,63 @@ fn with_stream_video_title(mut video: Video, file_name: &str) -> Video {
     if video.title.is_none()
         && let Some(stem) = Path::new(file_name).file_stem().and_then(OsStr::to_str)
     {
-        video.title = Some(if stem.chars().count() >= 80 {
-            Video::truncate_title(stem, 80)
-        } else {
-            stem.to_string()
-        });
+        video.title = Some(part_title_from_stem(stem));
     }
     video
+}
+
+/// 分 P 名称。录制文件名里有 `2026-11-25 02-53-21` 这种时间时只留这一段；
+/// 合并成品的文件名多了 `-合并`，分 P 名称不带它。没有这段时间时才退回整个文件名。
+fn part_title_from_stem(stem: &str) -> String {
+    if let Some(time) = recording_timestamp(stem) {
+        return time;
+    }
+    if stem.chars().count() >= 80 {
+        Video::truncate_title(stem, 80)
+    } else {
+        stem.to_string()
+    }
+}
+
+/// 文件名里第一次出现的录制时间，格式与录制模板的 `%Y-%m-%d %H-%M-%S` 一致。
+fn recording_timestamp(stem: &str) -> Option<String> {
+    let bytes = stem.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let last = bytes.len() - 19;
+    let mut index = 0;
+    while index <= last {
+        if is_recording_timestamp(&bytes[index..index + 19]) {
+            return Some(stem[index..index + 19].to_string());
+        }
+        index += 1;
+    }
+    None
+}
+
+fn is_recording_timestamp(bytes: &[u8]) -> bool {
+    let digit = |b: u8| b.is_ascii_digit();
+    bytes.len() == 19
+        && digit(bytes[0])
+        && digit(bytes[1])
+        && digit(bytes[2])
+        && digit(bytes[3])
+        && bytes[4] == b'-'
+        && digit(bytes[5])
+        && digit(bytes[6])
+        && bytes[7] == b'-'
+        && digit(bytes[8])
+        && digit(bytes[9])
+        && bytes[10] == b' '
+        && digit(bytes[11])
+        && digit(bytes[12])
+        && bytes[13] == b'-'
+        && digit(bytes[14])
+        && digit(bytes[15])
+        && bytes[16] == b'-'
+        && digit(bytes[17])
+        && digit(bytes[18])
 }
 
 impl Line {
@@ -777,6 +822,27 @@ mod tests {
         assert_eq!(probe_post_bytes(&serde_json::json!({})), fallback);
         assert_eq!(probe_post_bytes(&serde_json::json!({"post": 0})), fallback);
         assert_eq!(probe_post_bytes(&serde_json::json!({"post": -1})), fallback);
+    }
+
+    #[test]
+    fn part_title_is_the_recording_time_even_for_a_merged_file() {
+        let single = "卡尔卡滨kb｜2026-11-25 02-53-21｜有卡尔就会选，没卡尔练英雄";
+        let merged = "卡尔卡滨kb｜2026-11-25 02-53-21｜有卡尔就会选，没卡尔练英雄-合并";
+        assert_eq!(part_title_from_stem(single), "2026-11-25 02-53-21");
+        assert_eq!(part_title_from_stem(merged), "2026-11-25 02-53-21");
+        assert_eq!(
+            part_title_from_stem("2026-11-25 02-53-21"),
+            "2026-11-25 02-53-21"
+        );
+    }
+
+    #[test]
+    fn part_title_without_a_recording_time_keeps_the_file_stem() {
+        assert_eq!(part_title_from_stem("手动上传"), "手动上传");
+        let long = "无时间".repeat(30);
+        let title = part_title_from_stem(&long);
+        assert_eq!(title.chars().count(), 80);
+        assert!(title.ends_with("..."));
     }
 
     /// 真实网络测速仍能选出可用线路。默认忽略，本地验证：

@@ -142,9 +142,10 @@ async fn seal_cup(
     if !sources.is_empty() {
         let refs: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
         let retention = Retention::without_delay(ctx.pool().clone());
-        retention::remove(&retention, &refs)
-            .await
-            .change_context(AppError::Unknown)?;
+        // 源文件删失败也不能把成品丢下：否则盘上同时留着源和 mp4，又没有进入上传。
+        if let Err(e) = retention::remove(&retention, &refs).await {
+            warn!(error = %format!("{e:#}"), "合并后的源分段没删干净，成品仍会上传");
+        }
     }
     jobs.send(merged)
         .await
@@ -167,13 +168,13 @@ async fn upload_cups(
             {
                 Ok(bvid) => {
                     archive = Some(bvid);
-                    if let Err(e) = execute_postprocessor(vec![path], &ctx).await {
-                        warn!(error = %e, "这一杯已经投稿，删除本地文件失败");
+                    if let Err(e) = delete_uploaded_file(&path, &ctx).await {
+                        warn!(error = %format!("{e:#}"), "这一杯已经投稿，删除本地文件失败");
                     }
                     break;
                 }
                 Err(e) => {
-                    warn!(error = %e, "这一杯上传失败，稍后重试");
+                    warn!(error = %format!("{e:#}"), "这一杯上传失败，稍后重试");
                     tokio::time::sleep(Duration::from_secs(20)).await;
                 }
             }
@@ -227,18 +228,18 @@ async fn merge_cup(events: &[SegmentInfo]) -> AppResult<PathBuf> {
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or("cup");
-    let output = parent.join(format!("{stem}-合并.mp4"));
-    let list_path = parent.join(format!("{stem}-合并.txt"));
-    let mut ts_paths = Vec::with_capacity(events.len());
+    // 上次合并如果中途被打断，.ts 和半截 mp4 会留在源文件旁边。先清掉再开始，避免再复制一套。
+    let mut scratch = MergeScratch::new(parent, stem);
+    let output = scratch.output();
     let merged = async {
         let mut list = String::new();
         for (index, event) in events.iter().enumerate() {
-            let ts = parent.join(format!("{stem}-合并-{index}.ts"));
+            let ts = scratch.ts_path(index);
             remux_to_mpegts(&event.prev_file_path, &ts).await?;
             let listed = ts.to_string_lossy().replace('\'', "'\\''");
             list.push_str(&format!("file '{listed}'\n"));
-            ts_paths.push(ts);
         }
+        let list_path = scratch.list_path();
         std::fs::write(&list_path, list).change_context_lazy(|| AppError::Unknown)?;
         // 每段录制时间戳都从 0 开始。先转成 MPEG-TS，再用 concat 解复用器按顺序接上，
         // 封回 mp4 时时间戳是连续的，避免分 P 里出现跳变被 B 站退回。
@@ -253,14 +254,125 @@ async fn merge_cup(events: &[SegmentInfo]) -> AppResult<PathBuf> {
         if !status.success() {
             return Err(Report::new(AppError::Custom("ffmpeg 合并这一杯失败".into())));
         }
+        if std::fs::metadata(&output).map(|meta| meta.len() == 0).unwrap_or(true) {
+            return Err(Report::new(AppError::Custom("ffmpeg 合并这一杯得到空文件".into())));
+        }
         Ok(output)
     }
     .await;
-    let _ = std::fs::remove_file(&list_path);
-    for ts in &ts_paths {
-        let _ = std::fs::remove_file(ts);
+    if merged.is_ok() {
+        scratch.keep_output = true;
     }
     merged
+}
+
+/// 合并的临时文件。失败或这个任务被取消时删掉 .ts、列表和半截 mp4；成功时只留下成品。
+struct MergeScratch {
+    parent: PathBuf,
+    stem: String,
+    keep_output: bool,
+}
+
+impl MergeScratch {
+    fn new(parent: &Path, stem: &str) -> Self {
+        let scratch = Self {
+            parent: parent.to_path_buf(),
+            stem: stem.to_string(),
+            keep_output: false,
+        };
+        scratch.clear();
+        scratch
+    }
+
+    fn output(&self) -> PathBuf {
+        self.parent.join(format!("{}-合并.mp4", self.stem))
+    }
+
+    fn list_path(&self) -> PathBuf {
+        self.parent.join(format!("{}-合并.txt", self.stem))
+    }
+
+    fn ts_path(&self, index: usize) -> PathBuf {
+        self.parent
+            .join(format!("{}-合并-{index}.ts", self.stem))
+    }
+
+    fn clear(&self) {
+        let _ = std::fs::remove_file(self.list_path());
+        if !self.keep_output {
+            let _ = std::fs::remove_file(self.output());
+        }
+        let prefix = format!("{}-合并-", self.stem);
+        let Ok(entries) = std::fs::read_dir(&self.parent) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if name.starts_with(&prefix) && name.ends_with(".ts") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+impl Drop for MergeScratch {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// 投稿已经成功。按后处理删本地文件，删失败就再试几次。
+/// 文件已经不在算成功。后处理决定先留着的（保留这场）不在这里强删。
+async fn delete_uploaded_file(path: &Path, ctx: &Context) -> AppResult<()> {
+    let mut last: Option<Report<AppError>> = None;
+    for attempt in 1..=3 {
+        match execute_postprocessor(vec![path.to_path_buf()], ctx).await {
+            Ok(()) => {
+                if !path.exists() {
+                    return Ok(());
+                }
+                // 后处理正常返回但文件还在：保留这场或投稿后保留。不在这里强删，也不再空转。
+                warn!(path = %path.display(), "投稿成功，本地文件按保留规则留下");
+                return Ok(());
+            }
+            Err(e) => {
+                warn!(
+                    path = %path.display(),
+                    attempt,
+                    error = %format!("{e:#}"),
+                    "投稿成功后删除本地文件失败"
+                );
+                last = Some(e);
+                if !path.exists() {
+                    return Ok(());
+                }
+            }
+        }
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+    if !path.exists() {
+        return Ok(());
+    }
+    // 合并成品不在分段表里。后处理报错时再直接删一次，避免几个 GB 的 mp4 留在盘上。
+    // 分段表里的原文件交给后处理，这里不绕过「保留这场」。
+    if last.is_some() && !retention::is_tracked(ctx.pool(), path).await {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {
+                info!(path = %path.display(), "投稿成功，已直接删掉合并成品");
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => warn!(path = %path.display(), error = %e, "合并成品直接删除失败"),
+        }
+    }
+    match last {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 async fn remux_to_mpegts(input: &Path, ts: &Path) -> AppResult<()> {
@@ -901,6 +1013,47 @@ pub async fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_scratch_drops_leftovers_and_keeps_only_a_finished_mp4() {
+        let dir = std::env::temp_dir().join(format!(
+            "biliup-merge-scratch-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "主播｜2026-11-25 02-53-21｜标题";
+        let ts = dir.join(format!("{stem}-合并-0.ts"));
+        let txt = dir.join(format!("{stem}-合并.txt"));
+        let mp4 = dir.join(format!("{stem}-合并.mp4"));
+        let flv = dir.join(format!("{stem}.flv"));
+        std::fs::write(&ts, b"ts").unwrap();
+        std::fs::write(&txt, b"list").unwrap();
+        std::fs::write(&mp4, b"partial").unwrap();
+        std::fs::write(&flv, b"source").unwrap();
+
+        let started = MergeScratch::new(&dir, stem);
+        assert!(!ts.exists(), "新的一轮合并要先清掉上次留下的 ts");
+        assert!(!mp4.exists(), "半截 mp4 不能留到下一轮");
+        assert!(flv.exists(), "源录制文件不能被清临时文件时删掉");
+        drop(started);
+
+        std::fs::write(&ts, b"ts").unwrap();
+        std::fs::write(&txt, b"list").unwrap();
+        std::fs::write(&mp4, b"mp4").unwrap();
+        let mut done = MergeScratch::new(&dir, stem);
+        std::fs::write(done.ts_path(0), b"ts").unwrap();
+        std::fs::write(done.list_path(), b"list").unwrap();
+        std::fs::write(done.output(), b"mp4").unwrap();
+        done.keep_output = true;
+        let output = done.output();
+        drop(done);
+        assert!(!dir.join(format!("{stem}-合并-0.ts")).exists());
+        assert!(!dir.join(format!("{stem}-合并.txt")).exists());
+        assert_eq!(std::fs::read(&output).unwrap(), b"mp4");
+        assert!(flv.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn pack_cups(segments: &[(u64, f64)]) -> Vec<(u64, f64)> {
         let mut cups = Vec::new();

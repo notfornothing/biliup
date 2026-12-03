@@ -91,6 +91,19 @@ async fn tracked(pool: &ConnectionPool, path: &Path) -> sqlx::Result<Option<Trac
     .await
 }
 
+/// 这个路径是不是还在分段表里、并且还没标成已删除。合并成品不在表里。
+/// 数据库查询失败时当作还在表里，避免误删仍要保留的录制文件。
+pub async fn is_tracked(pool: &ConnectionPool, path: &Path) -> bool {
+    match tracked(pool, path).await {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "查询分段记录失败，不直接删除");
+            true
+        }
+    }
+}
+
 /// 删除点：删掉 `paths`（视频与弹幕文件混在一起，与后处理拿到的列表相同）。
 ///
 /// 工作台记录的分段在被引用、场次保留期内或 `keep_for_ms > 0` 时推迟删除，同一批里它的弹幕文件
@@ -211,7 +224,13 @@ async fn set_state(pool: &ConnectionPool, id: i64, state: &str) -> sqlx::Result<
 /// 删视频（或弹幕）文件并删掉它的关键帧索引缓存。
 async fn delete_video(path: &Path) -> io::Result<()> {
     info!("删除 - Removing: {}", path.display());
-    tokio::fs::remove_file(path).await?;
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            info!("删除 - 文件已经不在: {}", path.display());
+        }
+        Err(e) => return Err(e),
+    }
     remove_index(path);
     Ok(())
 }
