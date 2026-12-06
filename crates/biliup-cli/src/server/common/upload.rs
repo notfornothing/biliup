@@ -223,13 +223,15 @@ async fn merge_cup(events: &[SegmentInfo]) -> AppResult<PathBuf> {
         return Ok(events[0].prev_file_path.clone());
     }
     let first = &events[0].prev_file_path;
-    let parent = first.parent().unwrap_or_else(|| Path::new("."));
+    // 分段路径经常只是文件名。`parent()` 对这种路径返回空路径而不是 None，
+    // 空路径 `read_dir` 会失败，中间 .ts 就删不掉。
+    let parent = merge_parent(first);
     let stem = first
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or("cup");
     // 上次合并如果中途被打断，.ts 和半截 mp4 会留在源文件旁边。先清掉再开始，避免再复制一套。
-    let mut scratch = MergeScratch::new(parent, stem);
+    let mut scratch = MergeScratch::new(&parent, stem);
     let output = scratch.output();
     let merged = async {
         let mut list = String::new();
@@ -266,6 +268,14 @@ async fn merge_cup(events: &[SegmentInfo]) -> AppResult<PathBuf> {
     merged
 }
 
+/// 录制文件所在目录。没有目录的纯文件名落到当前目录，不能把空路径交给 `read_dir`。
+fn merge_parent(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
 /// 合并的临时文件。失败或这个任务被取消时删掉 .ts、列表和半截 mp4；成功时只留下成品。
 struct MergeScratch {
     parent: PathBuf,
@@ -275,8 +285,13 @@ struct MergeScratch {
 
 impl MergeScratch {
     fn new(parent: &Path, stem: &str) -> Self {
+        let parent = if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        };
         let scratch = Self {
-            parent: parent.to_path_buf(),
+            parent,
             stem: stem.to_string(),
             keep_output: false,
         };
@@ -303,8 +318,16 @@ impl MergeScratch {
             let _ = std::fs::remove_file(self.output());
         }
         let prefix = format!("{}-合并-", self.stem);
-        let Ok(entries) = std::fs::read_dir(&self.parent) else {
-            return;
+        let entries = match std::fs::read_dir(&self.parent) {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!(
+                    path = %self.parent.display(),
+                    error = %e,
+                    "合并临时文件目录打不开，.ts 没删掉"
+                );
+                return;
+            }
         };
         for entry in entries.flatten() {
             let file_name = entry.file_name();
@@ -1014,6 +1037,32 @@ pub async fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_segment_filename_merges_in_the_current_directory() {
+        let segment = Path::new("主播｜2026-12-06 19-03-23｜标题.flv");
+        let raw_parent = segment.parent().unwrap();
+        assert!(
+            raw_parent.as_os_str().is_empty(),
+            "纯文件名的 parent() 是空路径，不是 None"
+        );
+        assert!(
+            std::fs::read_dir(raw_parent).is_err(),
+            "空路径不能列目录，这就是 .ts 删不掉的原因"
+        );
+        assert_eq!(merge_parent(segment), PathBuf::from("."));
+        assert!(std::fs::read_dir(merge_parent(segment)).is_ok());
+        assert_eq!(
+            merge_parent(Path::new("records/主播.flv")),
+            PathBuf::from("records")
+        );
+        assert_eq!(merge_parent(Path::new("/opt/主播.flv")), PathBuf::from("/opt"));
+
+        let stem = format!("biliup-empty-parent-probe-{}", std::process::id());
+        let scratch = MergeScratch::new(Path::new(""), &stem);
+        assert_eq!(scratch.parent, PathBuf::from("."));
+        assert!(std::fs::read_dir(&scratch.parent).is_ok());
+    }
 
     #[test]
     fn merge_scratch_drops_leftovers_and_keeps_only_a_finished_mp4() {
